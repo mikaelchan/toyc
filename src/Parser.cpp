@@ -1,288 +1,276 @@
-#include "Parser.h"
-#include "llvm/ADT/STLExtras.h"
+#include "toyc/Parser.h"
+#include "toyc/Token.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/Casting.h"
 
-using namespace toy;
+namespace toy {
 
-// Get the precedence of the pending binary operator token.
-int Parser::getTokPrecedence() {
-  if (!isascii(curToken))
+bool Parser::check(TokenKind kind) {
+  return stream.current().kind == kind;
+}
+
+bool Parser::match(TokenKind kind) {
+    if (check(kind)) {
+        stream.advance();
+        return true;
+    }
+    return false;
+}
+
+Token Parser::consume(TokenKind kind, const char *error) {
+    if (check(kind)) {
+        Token t = stream.current();
+        stream.advance();
+        return t;
+    }
+    logError(error);
+    return Token{TokenKind::unknown, llvm::StringRef()}; 
+}
+
+std::unique_ptr<TranslationUnitAST> Parser::parse() {
+  std::vector<std::unique_ptr<FunctionAST>> functions;
+  std::vector<std::unique_ptr<PrototypeAST>> prototypes;
+
+  while (!isAtEnd()) {
+      if (match(TokenKind::semicolon)) {
+          continue;
+      }
+      
+      if (match(TokenKind::def)){
+        if (auto fn = parseDefinition()) {
+          functions.push_back(std::move(fn));
+        }
+        continue;
+      }
+      if (match(TokenKind::extern_kw)){
+        if (auto proto = parsePrototype()) {
+          prototypes.push_back(std::move(proto));
+        }
+        continue;
+      }
+      if (auto fn = parseTopLevelExpr()) {
+        functions.push_back(std::move(fn));
+      }
+  }
+  return std::make_unique<TranslationUnitAST>(std::move(functions), std::move(prototypes));
+}
+
+int Parser::getBinOpPrecedence() {
+  if (stream.current().kind != TokenKind::unknown)
     return -1;
+  
+  if (stream.current().text.size() != 1) return -1;
+  char op = stream.current().text[0];
 
-  int TokPrec = binopPrecedence[curToken];
-  if (TokPrec <= 0)
-    return -1;
-  return TokPrec;
+  static const std::map<char, int> Precedence = {
+      {'=', 2}, 
+      {'<', 10},
+      {'+', 20},
+      {'-', 20},
+      {'*', 40}
+  };
+  
+  auto it = Precedence.find(op);
+  if (it == Precedence.end()) return -1;
+  return it->second;
 }
 
-/// numberexpr ::= number
-std::unique_ptr<ExprAST> Parser::parseNumberExpr() {
-  auto Result = std::make_unique<NumberExprAST>(lexer.getValue());
-  getNextToken(); // consume the number
-  return std::move(Result);
+std::unique_ptr<ExprAST> Parser::parseLiteral() {
+  if (stream.current().kind == TokenKind::number) {
+      double val = 0;
+      if (stream.current().text.getAsDouble(val)) {
+        return logErrorExpr("Invalid number format");
+      }
+      stream.advance();
+      return std::make_unique<LiteralExprAST>(val);
+  }
+  
+  if (match(TokenKind::l_square)) {
+      std::vector<std::unique_ptr<ExprAST>> elements;
+      while(!isAtEnd() && !check(TokenKind::r_square)) {
+          auto elt = parseLiteral(); 
+          if (!elt) return nullptr;
+          elements.push_back(std::move(elt));
+              
+          match(TokenKind::comma);
+      }
+      if (!match(TokenKind::r_square)) return logErrorExpr("Unexpected end of file");
+
+      // Flatten logic remains same
+      if (elements.empty()) return std::make_unique<LiteralExprAST>(std::vector<double>{}, std::vector<int64_t>{0});
+      
+      ExprAST *firstExpr = elements[0].get();
+      if (!llvm::isa<LiteralExprAST>(firstExpr)) return logErrorExpr("Expected literal in array");
+      auto *first = llvm::cast<LiteralExprAST>(firstExpr);
+      
+      std::vector<int64_t> elementDims = first->getDims();
+      std::vector<double> allValues = first->getValues();
+      
+      for (size_t i = 1; i < elements.size(); ++i) {
+          ExprAST *currExpr = elements[i].get();
+          if (!llvm::isa<LiteralExprAST>(currExpr)) return logErrorExpr("Expected literal in array");
+          auto *curr = llvm::cast<LiteralExprAST>(currExpr);
+
+          if (curr->getDims() != elementDims) return logErrorExpr("Dimension mismatch in tensor literal");
+          
+          auto &vals = curr->getValues();
+          allValues.insert(allValues.end(), vals.begin(), vals.end());
+      }
+      
+      std::vector<int64_t> resultDims;
+      resultDims.push_back(elements.size());
+      resultDims.insert(resultDims.end(), elementDims.begin(), elementDims.end());
+      
+      return std::make_unique<LiteralExprAST>(std::move(allValues), std::move(resultDims));
+  }
+  
+  return logErrorExpr("Expected number of '[' for literal");
 }
 
-/// parenexpr ::= '(' expression ')'
-std::unique_ptr<ExprAST> Parser::parseParenExpr() {
-  getNextToken(); // eat (.
-  auto V = parseExpression();
-  if (!V)
-    return nullptr;
-
-  if (curToken != ')')
-    return parseError("expected ')'");
-  getNextToken(); // eat ).
-  return V;
-}
-
-/// identifierexpr
-///   ::= identifier
-///   ::= identifier '(' expression* ')'
 std::unique_ptr<ExprAST> Parser::parseIdentifierExpr() {
-  std::string IdName = std::string(lexer.getId());
-  getNextToken(); // eat identifier.
+  std::string idName = consume(TokenKind::identifier, "Expected identifier").text.str();
+  if (!match(TokenKind::l_paren))
+    return std::make_unique<VariableExprAST>(idName);
 
-  if (curToken != '(') // Simple variable ref.
-    return std::make_unique<VariableExprAST>(IdName);
+  // Call AST
+  std::vector<std::unique_ptr<ExprAST>> args;
+  while (!isAtEnd() && !check(TokenKind::r_paren)) {
+    auto arg = parseExpression();
+    if (!arg) return nullptr;
+    args.push_back(std::move(arg));
 
-  // Call.
-  getNextToken(); // eat (
-  std::vector<std::unique_ptr<ExprAST>> Args;
-  if (curToken != ')') {
-    while (true) {
-      if (auto Arg = parseExpression())
-        Args.push_back(std::move(Arg));
-      else
-        return nullptr;
-
-      if (curToken == ')')
-        break;
-
-      if (curToken != ',')
-        return parseError("Expected ')' or ',' in argument list");
-      getNextToken();
-    }
+    match(TokenKind::comma);
   }
-
-  getNextToken(); // Eat the ')'.
-  return std::make_unique<CallExprAST>(IdName, std::move(Args));
+  if (!match(TokenKind::r_paren)) return logErrorExpr("Expected ')'");
+  return std::make_unique<CallExprAST>(idName, std::move(args));
 }
 
-/// literalexpr ::= '[' expr (',' expr)* ']'
-std::unique_ptr<ExprAST> Parser::parseLiteralExpr() {
-  getNextToken(); // eat [
-
-  std::vector<std::unique_ptr<ExprAST>> Values;
-  while (true) {
-    if (auto Val = parseExpression())
-      Values.push_back(std::move(Val));
-    else
-      return nullptr;
-
-    if (curToken == ']')
-      break;
-
-    if (curToken != ',')
-      return parseError("Expected ']' or ',' in tensor literal");
-    getNextToken();
-  }
-  getNextToken(); // eat ]
-
-  // Simple 1D shape deduction used for now in Parser
-  std::vector<int64_t> Dims = {static_cast<int64_t>(Values.size())};
-  return std::make_unique<LiteralExprAST>(std::move(Values), std::move(Dims));
-}
-
-/// primary
-///   ::= identifierexpr
-///   ::= numberexpr
-///   ::= parenexpr
-///   ::= literalexpr
 std::unique_ptr<ExprAST> Parser::parsePrimary() {
-  switch (curToken) {
+  switch (stream.current().kind) {
   default:
-    return parseError("unknown token when expecting an expression");
-  case tok_identifier:
+    return logErrorExpr("unknown token when expecting an expression");
+  case TokenKind::identifier:
     return parseIdentifierExpr();
-  case tok_number:
-    return parseNumberExpr();
-  case '(':
+  case TokenKind::number:
+    return parseLiteral(); 
+  case TokenKind::l_square:
+    return parseLiteral(); 
+  case TokenKind::l_paren:
     return parseParenExpr();
-  case '[':
-    return parseLiteralExpr();
-  case tok_print:
-    getNextToken(); // eat print
-    if (curToken != '(')
-      return parseError("Expected '(' after print");
-    return std::make_unique<PrintExprAST>(
-        parseParenExpr()); // parseParenExpr consumes ( and )
-  case ';':                // ignore empty statement
-    return nullptr;
   }
 }
 
-/// binoprhs
-///   ::= ('+' primary)*
-std::unique_ptr<ExprAST> Parser::parseBinOpRHS(int ExprPrec,
-                                               std::unique_ptr<ExprAST> LHS) {
+std::unique_ptr<ExprAST> Parser::parseExpression() {
+  auto lhs = parsePrimary();
+  if (!lhs) return nullptr;
+  return parseBinOpRHS(0, std::move(lhs));
+}
+
+std::unique_ptr<ExprAST> Parser::parseBinOpRHS(int exprPrec, std::unique_ptr<ExprAST> lhs) {
   while (true) {
-    int TokPrec = getTokPrecedence();
+    int tokPrec = getBinOpPrecedence();
+    if (tokPrec < exprPrec) return lhs;
 
-    if (TokPrec < ExprPrec)
-      return LHS;
+    char binOp = stream.current().text[0]; 
+    stream.advance();
 
-    int BinOp = curToken;
-    getNextToken(); // eat binop
+    auto rhs = parsePrimary();
+    if (!rhs) return nullptr;
 
-    auto RHS = parsePrimary();
-    if (!RHS)
-      return nullptr;
+    int nextPrec = getBinOpPrecedence();
+    if (tokPrec < nextPrec) {
+      rhs = parseBinOpRHS(tokPrec + 1, std::move(rhs));
+      if (!rhs) return nullptr;
+    }
+    lhs = std::make_unique<BinaryExprAST>(binOp, std::move(lhs), std::move(rhs));
+  }
+}
 
-    int NextPrec = getTokPrecedence();
-    if (TokPrec < NextPrec) {
-      RHS = parseBinOpRHS(TokPrec + 1, std::move(RHS));
-      if (!RHS)
+std::unique_ptr<BlockExprAST> Parser::parseBlock() {
+    if (consume(TokenKind::l_brace, "Expected {").kind == TokenKind::unknown)
+        return nullptr;
+
+    std::vector<std::unique_ptr<ExprAST>> exprs;
+    while (!isAtEnd() && !check(TokenKind::r_brace)) {
+      if (match(TokenKind::semicolon)) continue;
+
+      if (match(TokenKind::var_kw)) {
+        auto decl = parseDeclaration();
+        if (!decl) return nullptr;
+        exprs.push_back(std::move(decl));
+        continue;
+      }
+
+      if (match(TokenKind::return_kw)) {
+        auto expr = parseExpression();
+        if (!expr) return nullptr;
+        exprs.push_back(std::make_unique<ReturnExprAST>(std::move(expr)));
+        continue;
+      }
+
+      auto expr = parseExpression();
+      if (!expr) return nullptr;
+      exprs.push_back(std::move(expr));
+    }
+    
+    if (!match(TokenKind::r_brace)) {
+        logError("Expected }");
         return nullptr;
     }
-
-    LHS =
-        std::make_unique<BinaryExprAST>(BinOp, std::move(LHS), std::move(RHS));
-  }
+    
+    return std::make_unique<BlockExprAST>(std::move(exprs));
 }
 
-/// expression
-///   ::= primary binoprhs
-///   ::= return expr
-///   ::= print(expr)  <-- treated as builtin or generic expr?
-/// We handle keywords effectively as expressions or statements.
-std::unique_ptr<ExprAST> Parser::parseExpression() {
-  if (curToken == tok_return) {
-    return parseReturn();
-  }
-  // var decl handled in parseBlock/parseVarDecl
-
-  auto LHS = parsePrimary();
-  if (!LHS) {
-    return nullptr;
-  }
-
-  return parseBinOpRHS(0, std::move(LHS));
+std::unique_ptr<VarDeclExprAST> Parser::parseDeclaration() {
+    std::string name = consume(TokenKind::identifier, "Expected identifier name in declaration").text.str();
+    if (consume(TokenKind::equal, "Expected =").kind == TokenKind::unknown) return nullptr;
+    auto init = parseExpression();
+    if (!init) return nullptr;
+    return std::make_unique<VarDeclExprAST>(name, std::move(init));
 }
 
-std::unique_ptr<ExprAST> Parser::parseReturn() {
-  getNextToken(); // eat return
-  auto E = parseExpression();
-  // ReturnExprAST IS defined in AST.h now.
-  return std::make_unique<ReturnExprAST>(std::move(E));
-}
-
-std::unique_ptr<ExprAST> Parser::parseVarDecl() {
-  getNextToken(); // eat var
-
-  if (curToken != tok_identifier)
-    return parseError("Expected identifier after var");
-
-  std::string Name(lexer.getId());
-  getNextToken(); // eat name
-
-  std::unique_ptr<ExprAST> InitVal;
-  if (curToken == '=') {
-    getNextToken(); // eat =
-    InitVal = parseExpression();
-  }
-
-  // Semicolon consumption?
-  // Let's assume statements in block end with ;?
-  return std::make_unique<VarDeclExprAST>(Name, std::move(InitVal));
-}
-
-/// block ::= { expression* }
-std::unique_ptr<ExprAST> Parser::parseBlock() {
-  if (curToken != '{')
-    return parseError("Expected '{'");
-  getNextToken(); // eat {
-
-  std::vector<std::unique_ptr<ExprAST>> Exprs;
-  while (curToken != '}' && curToken != tok_eof) {
-    if (curToken == ';') {
-      getNextToken();
-      continue;
-    }
-
-    if (curToken == tok_var) {
-      if (auto E = parseVarDecl())
-        Exprs.push_back(std::move(E));
-      else
-        getNextToken(); // Recover
-    } else {
-      if (auto E = parseExpression())
-        Exprs.push_back(std::move(E));
-      else
-        getNextToken(); // Recover
-    }
-
-    // Optional semicolon
-    if (curToken == ';')
-      getNextToken();
-  }
-
-  if (curToken != '}')
-    return parseError("Expected '}'");
-  getNextToken(); // eat }
-
-  return std::make_unique<BlockExprAST>(std::move(Exprs));
-}
-
-/// prototype
-///   ::= id '(' id* ')'
 std::unique_ptr<PrototypeAST> Parser::parsePrototype() {
-  if (curToken != tok_identifier)
-    return parsePrototypeError("Expected function name in prototype");
+  std::string fnName = consume(TokenKind::identifier, "Expected function name in prototype").text.str(); 
+  if (consume(TokenKind::l_paren, "Expected (").kind == TokenKind::unknown) return nullptr;
+  std::vector<std::string> argNames;
+  while (!isAtEnd() && !check(TokenKind::r_paren)) {
+    argNames.push_back(consume(TokenKind::identifier, "Expected identifier").text.str()); 
+    match(TokenKind::comma);
+  }
 
-  std::string FnName(lexer.getId());
-  getNextToken();
+  if (!match(TokenKind::r_paren)) return logErrorP("Expected ) in prototype");
 
-  if (curToken != '(')
-    return parsePrototypeError("Expected '(' in prototype");
-
-  std::vector<std::string> ArgNames;
-  while (getNextToken() == tok_identifier)
-    ArgNames.push_back(std::string(lexer.getId()));
-
-  if (curToken != ')')
-    return parsePrototypeError("Expected ')' in prototype");
-
-  getNextToken(); // eat ')'.
-
-  return std::make_unique<PrototypeAST>(FnName, std::move(ArgNames));
+  return std::make_unique<PrototypeAST>(fnName, std::move(argNames));
 }
 
-/// definition ::= 'def' prototype block
 std::unique_ptr<FunctionAST> Parser::parseDefinition() {
-  getNextToken(); // eat def.
-  auto Proto = parsePrototype();
-  if (!Proto)
-    return nullptr;
+  auto proto = parsePrototype();
+  if (!proto) return nullptr;
 
-  if (auto E = parseBlock())
-    return std::make_unique<FunctionAST>(std::move(Proto), std::move(E));
+  auto block = parseBlock();
+  if (!block) return nullptr;
+  
+  return std::make_unique<FunctionAST>(std::move(proto), std::move(block));
+}
+
+std::unique_ptr<FunctionAST> Parser::parseTopLevelExpr() {
+  if (auto e = parseExpression()) {
+    auto proto = std::make_unique<PrototypeAST>("__anon_expr", std::vector<std::string>());
+    std::vector<std::unique_ptr<ExprAST>> exprs;
+    exprs.push_back(std::move(e));
+    auto block = std::make_unique<BlockExprAST>(std::move(exprs));
+    
+    return std::make_unique<FunctionAST>(std::move(proto), std::move(block));
+  }
   return nullptr;
 }
 
-std::unique_ptr<ModuleAST> Parser::parseModule() {
-  std::vector<std::unique_ptr<FunctionAST>> Functions;
-  while (curToken != tok_eof) {
-    if (curToken == tok_def) {
-      if (auto Fn = parseDefinition()) {
-        Functions.push_back(std::move(Fn));
-      } else {
-        // skip token to recover
-        getNextToken();
-      }
-    } else {
-      // skip
-      getNextToken();
-    }
-  }
-  return std::make_unique<ModuleAST>(std::move(Functions));
+std::unique_ptr<ExprAST> Parser::parseParenExpr() {
+  consume(TokenKind::l_paren, "Expected (");
+  auto expr = parseExpression();
+  if (!expr) return nullptr;
+  if (consume(TokenKind::r_paren, "Expected )").kind == TokenKind::unknown) return nullptr;
+  return expr;
 }
+
+} // namespace toy
